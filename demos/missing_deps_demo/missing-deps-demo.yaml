@@ -12,7 +12,7 @@ settings:
 
 jobs:
   - name: demo-build
-    cwd: demos/missing_deps_demo
+    checkout: demos/missing_deps_demo
     phases:
       sync:
         - python -c "import time; print('Syncing demo repository...'); time.sleep(2)"

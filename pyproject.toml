@@ -36,6 +36,9 @@ addopts = "-ra -q"
 testpaths = [
     "tests",
 ]
+filterwarnings = [
+    "ignore:.*'cwd' is deprecated.*:FutureWarning",
+]
 
 [tool.ruff]
 target-version = "py311"

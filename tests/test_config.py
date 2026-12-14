@@ -143,7 +143,7 @@ def test_cwd_directory_must_exist(tmp_path):
 
     with pytest.raises(ConfigError) as exc:
         load_config(config_file)
-    assert "cwd' directory does not exist" in str(exc.value)
+    assert "checkout' directory does not exist" in str(exc.value)
 
 
 def test_empty_commands_list(tmp_path):
@@ -1055,7 +1055,7 @@ def test_disabled_job_skips_cwd_existence_check(tmp_path):
     """, encoding="utf-8")
     with pytest.raises(ConfigError) as exc:
         load_config(bad_schema_file)
-    assert "cwd' field must be a non-empty string" in str(exc.value)
+    assert "checkout' field must be a non-empty string" in str(exc.value)
 
 
 def test_load_config_check_cwd_false_and_job_filter(tmp_path):
@@ -1079,7 +1079,7 @@ def test_load_config_check_cwd_false_and_job_filter(tmp_path):
     # 1. Default check_cwd=True without filter fails on job-missing
     with pytest.raises(ConfigError) as exc:
         load_config(config_file)
-    assert "Job 'job-missing' 'cwd' directory does not exist" in str(exc.value)
+    assert "Job 'job-missing' 'checkout' directory does not exist" in str(exc.value)
 
     # 2. check_cwd=False succeeds even though job-missing is enabled and missing on disk
     config_no_check = load_config(config_file, check_cwd=False)
@@ -1092,7 +1092,7 @@ def test_load_config_check_cwd_false_and_job_filter(tmp_path):
     # 4. job_filter=["job-missing"] fails because the selected job's cwd is missing
     with pytest.raises(ConfigError) as exc2:
         load_config(config_file, job_filter=["job-missing"])
-    assert "Job 'job-missing' 'cwd' directory does not exist" in str(exc2.value)
+    assert "Job 'job-missing' 'checkout' directory does not exist" in str(exc2.value)
 
 
 def test_config_resume_setup_commands_valid_and_default(tmp_path):
@@ -1162,6 +1162,462 @@ def test_config_resume_setup_commands_validation_errors(
     with pytest.raises(ConfigError) as exc:
         load_config(cfg_path)
     assert expected_error in str(exc.value)
+
+
+# ---------------------------------------------------------------------------
+# REFACTOR-001: Shared job settings ('common') and 'cwd' -> 'checkout'
+# ---------------------------------------------------------------------------
+
+
+def test_legacy_cwd_loads_with_future_warning(tmp_path):
+    """Profile without 'common' and using 'cwd' loads identically with FutureWarning."""
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    cfg = tmp_path / "legacy.yaml"
+    cfg.write_text(
+        f"""
+        jobs:
+          - name: legacy-job
+            cwd: "{workspace.as_posix()}"
+            commands:
+              - "echo legacy"
+        """,
+        encoding="utf-8",
+    )
+
+    with pytest.warns(
+        FutureWarning,
+        match="Job 'legacy-job': 'cwd' is deprecated, use 'checkout'",
+    ):
+        config = load_config(cfg)
+
+    assert len(config.jobs) == 1
+    assert config.jobs[0].name == "legacy-job"
+    assert Path(config.jobs[0].cwd) == workspace
+    assert config.jobs[0].commands == ["echo legacy"]
+
+
+def test_checkout_key_loads_without_warning(tmp_path):
+    """Profile with 'checkout' sets Job.cwd and emits no deprecation warning."""
+    import warnings
+
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    cfg = tmp_path / "checkout.yaml"
+    cfg.write_text(
+        f"""
+        jobs:
+          - name: modern-job
+            checkout: "{workspace.as_posix()}"
+            commands:
+              - "echo modern"
+        """,
+        encoding="utf-8",
+    )
+
+    with warnings.catch_warnings(record=True) as recorded:
+        warnings.simplefilter("always")
+        config = load_config(cfg)
+
+    assert not [w for w in recorded if issubclass(w.category, FutureWarning)]
+    assert Path(config.jobs[0].cwd) == workspace
+
+
+def test_checkout_and_cwd_on_same_job_raises(tmp_path):
+    """Specifying both 'checkout' and 'cwd' on a job raises ConfigError."""
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    cfg = tmp_path / "both.yaml"
+    cfg.write_text(
+        f"""
+        jobs:
+          - name: dual-job
+            checkout: "{workspace.as_posix()}"
+            cwd: "{workspace.as_posix()}"
+            commands: ["echo hi"]
+        """,
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ConfigError, match="specifies both 'checkout' and 'cwd'"):
+        load_config(cfg)
+
+
+def test_neither_checkout_nor_cwd_raises_mentioning_checkout(tmp_path):
+    """Missing both 'checkout' and 'cwd' raises ConfigError mentioning 'checkout'."""
+    cfg = tmp_path / "neither.yaml"
+    cfg.write_text(
+        """
+        jobs:
+          - name: missing-dir-job
+            commands: ["echo hi"]
+        """,
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ConfigError, match="missing 'checkout' field"):
+        load_config(cfg)
+
+
+def test_nonexistent_checkout_enabled_vs_disabled(tmp_path):
+    """Non-existent 'checkout' fails for enabled jobs, skipped for build_it: false."""
+    missing = tmp_path / "does_not_exist"
+
+    enabled_cfg = tmp_path / "enabled.yaml"
+    enabled_cfg.write_text(
+        f"""
+        jobs:
+          - name: active-job
+            checkout: "{missing.as_posix()}"
+            commands: ["echo hi"]
+        """,
+        encoding="utf-8",
+    )
+    with pytest.raises(ConfigError, match="'checkout' directory does not exist"):
+        load_config(enabled_cfg)
+
+    disabled_cfg = tmp_path / "disabled.yaml"
+    disabled_cfg.write_text(
+        f"""
+        jobs:
+          - name: inactive-job
+            checkout: "{missing.as_posix()}"
+            build_it: false
+            commands: ["echo hi"]
+        """,
+        encoding="utf-8",
+    )
+    config = load_config(disabled_cfg)
+    assert config.jobs[0].build_it is False
+    assert Path(config.jobs[0].cwd) == missing
+
+
+def test_common_phases_inherited_and_partial_override_preserves_order(tmp_path):
+    """common.phases is inherited; overriding phases.build preserves phase order."""
+    ws_a = tmp_path / "a"
+    ws_b = tmp_path / "b"
+    ws_a.mkdir()
+    ws_b.mkdir()
+    cfg = tmp_path / "common_phases.yaml"
+    cfg.write_text(
+        f"""
+        common:
+          resume_setup_commands:
+            - "call env.bat"
+          phases:
+            sync:
+              - "call env.bat"
+              - "call sync-step"
+            build:
+              - "call env.bat"
+              - "call build-debug"
+        jobs:
+          - name: job-a
+            checkout: "{ws_a.as_posix()}"
+          - name: job-b
+            checkout: "{ws_b.as_posix()}"
+            phases:
+              build:
+                - "call env.bat"
+                - "call build-release"
+        """,
+        encoding="utf-8",
+    )
+
+    config = load_config(cfg)
+    assert config.jobs[0].resume_setup_commands == ["call env.bat"]
+    assert list(config.jobs[0].phases.keys()) == ["sync", "build"]
+    assert config.jobs[0].phases["sync"] == ["call env.bat", "call sync-step"]
+    assert config.jobs[0].phases["build"] == ["call env.bat", "call build-debug"]
+
+    assert list(config.jobs[1].phases.keys()) == ["sync", "build"]
+    assert config.jobs[1].phases["sync"] == ["call env.bat", "call sync-step"]
+    assert config.jobs[1].phases["build"] == ["call env.bat", "call build-release"]
+
+
+def test_common_phases_list_replacement(tmp_path):
+    """Overriding phases.sync replaces the inherited list completely."""
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    cfg = tmp_path / "replace_list.yaml"
+    cfg.write_text(
+        f"""
+        common:
+          phases:
+            sync:
+              - "step-1"
+              - "step-2"
+            build:
+              - "build-1"
+        jobs:
+          - name: job-1
+            checkout: "{ws.as_posix()}"
+            phases:
+              sync:
+                - "custom-sync-only"
+        """,
+        encoding="utf-8",
+    )
+
+    config = load_config(cfg)
+    assert config.jobs[0].phases["sync"] == ["custom-sync-only"]
+    assert config.jobs[0].phases["build"] == ["build-1"]
+
+
+def test_common_env_deep_merge(tmp_path):
+    """common.env deep-merges with job env, with job keys taking precedence."""
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    cfg = tmp_path / "env_merge.yaml"
+    cfg.write_text(
+        f"""
+        common:
+          env:
+            SHARED: "from-common"
+            OVERRIDE_ME: "common-val"
+          commands: ["echo 1"]
+        jobs:
+          - name: job-1
+            checkout: "{ws.as_posix()}"
+            env:
+              OVERRIDE_ME: "job-val"
+              JOB_ONLY: "extra"
+        """,
+        encoding="utf-8",
+    )
+
+    config = load_config(cfg)
+    assert config.jobs[0].env == {
+        "SHARED": "from-common",
+        "OVERRIDE_ME": "job-val",
+        "JOB_ONLY": "extra",
+    }
+
+
+def test_common_commands_vs_phases_exclusion(tmp_path):
+    """Job with 'commands' does not inherit common.phases, and vice versa."""
+    ws = tmp_path / "ws"
+    ws.mkdir()
+
+    cfg1 = tmp_path / "job_commands_over_common_phases.yaml"
+    cfg1.write_text(
+        f"""
+        common:
+          phases:
+            sync: ["echo sync"]
+            build: ["echo build"]
+        jobs:
+          - name: job-cmd
+            checkout: "{ws.as_posix()}"
+            commands: ["echo flat"]
+        """,
+        encoding="utf-8",
+    )
+    config1 = load_config(cfg1)
+    assert config1.jobs[0].commands == ["echo flat"]
+    assert config1.jobs[0].phases == {"default": ["echo flat"]}
+
+    cfg2 = tmp_path / "job_phases_over_common_commands.yaml"
+    cfg2.write_text(
+        f"""
+        common:
+          commands: ["echo flat"]
+        jobs:
+          - name: job-phased
+            checkout: "{ws.as_posix()}"
+            phases:
+              build: ["echo build"]
+        """,
+        encoding="utf-8",
+    )
+    config2 = load_config(cfg2)
+    assert config2.jobs[0].phases == {"build": ["echo build"]}
+    assert config2.jobs[0].commands == ["echo build"]
+
+
+@pytest.mark.parametrize("forbidden_key", ["name", "checkout", "cwd", "build_it"])
+def test_common_forbidden_per_job_keys_raise(tmp_path, forbidden_key):
+    """common containing per-job keys raises ConfigError naming the key."""
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    val = "false" if forbidden_key == "build_it" else '"some-value"'
+    cfg = tmp_path / f"forbidden_{forbidden_key}.yaml"
+    cfg.write_text(
+        f"""
+        common:
+          {forbidden_key}: {val}
+          commands: ["echo 1"]
+        jobs:
+          - name: job-1
+            checkout: "{ws.as_posix()}"
+        """,
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ConfigError, match=forbidden_key):
+        load_config(cfg)
+
+
+def test_common_not_a_dict_raises(tmp_path):
+    """Non-dict 'common' section raises ConfigError."""
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    cfg = tmp_path / "bad_common.yaml"
+    cfg.write_text(
+        f"""
+        common:
+          - "not-a-dict"
+        jobs:
+          - name: job-1
+            checkout: "{ws.as_posix()}"
+            commands: ["echo 1"]
+        """,
+        encoding="utf-8",
+    )
+
+    with pytest.raises(ConfigError, match="'common' section must be a dictionary"):
+        load_config(cfg)
+
+
+def test_common_env_var_expansion(tmp_path, monkeypatch):
+    """${VAR} inside 'common' is expanded into inherited job values."""
+    monkeypatch.setenv("LBS_COMMON_FLAG", "--release-mode")
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    cfg = tmp_path / "common_var.yaml"
+    cfg.write_text(
+        f"""
+        common:
+          commands:
+            - "python build.py ${{LBS_COMMON_FLAG}}"
+        jobs:
+          - name: job-1
+            checkout: "{ws.as_posix()}"
+        """,
+        encoding="utf-8",
+    )
+
+    config = load_config(cfg)
+    assert config.jobs[0].commands == ["python build.py --release-mode"]
+
+
+def test_common_deep_copy_isolation(tmp_path):
+    """Two jobs inheriting from 'common' do not share mutable list or dict objects."""
+    ws_a = tmp_path / "a"
+    ws_b = tmp_path / "b"
+    ws_a.mkdir()
+    ws_b.mkdir()
+    cfg = tmp_path / "isolation.yaml"
+    cfg.write_text(
+        f"""
+        common:
+          resume_setup_commands:
+            - "call env.bat"
+          env:
+            MODE: "debug"
+          phases:
+            build:
+              - "echo build"
+        jobs:
+          - name: job-a
+            checkout: "{ws_a.as_posix()}"
+          - name: job-b
+            checkout: "{ws_b.as_posix()}"
+        """,
+        encoding="utf-8",
+    )
+
+    config = load_config(cfg)
+    config.jobs[0].phases["build"].append("mutated")
+    config.jobs[0].resume_setup_commands.append("mutated")
+    config.jobs[0].env["MODE"] = "mutated"
+
+    assert config.jobs[1].phases["build"] == ["echo build"]
+    assert config.jobs[1].resume_setup_commands == ["call env.bat"]
+    assert config.jobs[1].env["MODE"] == "debug"
+
+
+def test_common_and_checkout_equivalence_with_legacy(tmp_path):
+    """Old-style and common+checkout profiles yield equal jobs and config hash."""
+    from lbs.runner import compute_config_hash
+
+    ws_a = tmp_path / "a"
+    ws_b = tmp_path / "b"
+    ws_a.mkdir()
+    ws_b.mkdir()
+
+    old_cfg = tmp_path / "old.yaml"
+    old_cfg.write_text(
+        f"""
+        settings:
+          log_dir: "./logs"
+          stop_on_failure: true
+        jobs:
+          - name: job-a
+            cwd: "{ws_a.as_posix()}"
+            build_it: false
+            resume_setup_commands:
+              - "call env.bat"
+            phases:
+              sync:
+                - "call env.bat"
+                - "call sync"
+              build:
+                - "call env.bat"
+                - "call build --debug"
+          - name: job-b
+            cwd: "{ws_b.as_posix()}"
+            build_it: false
+            resume_setup_commands:
+              - "call env.bat"
+            phases:
+              sync:
+                - "call env.bat"
+                - "call sync"
+              build:
+                - "call env.bat"
+                - "call build --release"
+        """,
+        encoding="utf-8",
+    )
+
+    new_cfg = tmp_path / "new.yaml"
+    new_cfg.write_text(
+        f"""
+        settings:
+          log_dir: "./logs"
+          stop_on_failure: true
+        common:
+          resume_setup_commands:
+            - "call env.bat"
+          phases:
+            sync:
+              - "call env.bat"
+              - "call sync"
+            build:
+              - "call env.bat"
+              - "call build --debug"
+        jobs:
+          - name: job-a
+            build_it: false
+            checkout: "{ws_a.as_posix()}"
+          - name: job-b
+            build_it: false
+            checkout: "{ws_b.as_posix()}"
+            phases:
+              build:
+                - "call env.bat"
+                - "call build --release"
+        """,
+        encoding="utf-8",
+    )
+
+    old = load_config(old_cfg)
+    new = load_config(new_cfg)
+    assert old.jobs == new.jobs
+    assert old.settings == new.settings
+    assert compute_config_hash(old) == compute_config_hash(new)
+
 
 
 

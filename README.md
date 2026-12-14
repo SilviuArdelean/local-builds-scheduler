@@ -15,7 +15,7 @@ Instead of maximizing parallel execution, Local Build Scheduler focuses on seria
 ## Key Features
 
 - **Sequential Execution**: Runs jobs one at a time to prevent CPU, disk, and build-cache contention.
-- **Job-level Isolation**: Each job runs in its specified working directory (`cwd`) with customizable environment variables.
+- **Job-level Isolation**: Each job runs in its specified working directory (`checkout`) with customizable environment variables.
 - **Robust Error Handling**: Configure whether to stop execution on job failure or continue running subsequent jobs in the queue.
 - **Timeout and Retry Controls**: Set custom command timeouts and retry attempts with configurable delays at the individual job level.
 - **Detailed Session & Job Logging**: Generates high-level session summaries as well as separate, real-time command output logs for every job.
@@ -108,7 +108,7 @@ settings:
 
 jobs:
   - name: workspace-a
-    cwd: "c:\\projects\\workspace-a"
+    checkout: "c:\\projects\\workspace-a"
     env:
       BUILD_MODE: "debug"
       PATH: "d:\\tools;%PATH%"
@@ -123,7 +123,7 @@ jobs:
       - npm run build
 
   - name: workspace-b
-    cwd: "d:\\projects\\workspace-b"
+    checkout: "d:\\projects\\workspace-b"
     commands:
       - cargo clean
       - cargo build --release
@@ -160,13 +160,18 @@ The `jobs` key contains a list of jobs executed sequentially in the specified or
 | Parameter | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
 | `name` | `string` | *(Required)* | Unique name identifying the job. |
-| `cwd` | `string` | *(Required)* | Absolute path to the working directory where the job's commands will execute. |
-| `commands` | `list[str]` | *(Required)* | List of shell commands to execute in sequence. A command failure terminates the job block. |
+| `checkout` | `string` | *(Required)* | Path to the working directory (checkout) where the job's commands will execute. `cwd` is accepted as a deprecated alias (emits `FutureWarning`). |
+| `commands` | `list[str]` | *(Conditional)* | List of shell commands to execute in sequence. Mutually exclusive with `phases`. |
+| `phases` | `dict[str, list[str]]` | *(Conditional)* | Named execution stages (e.g., `sync`, `build`). Mutually exclusive with `commands`. |
+| `build_it` | `boolean` | `true` | Activation toggle. When `false`, the job is skipped. |
 | `env` | `dict[str, str]` | `{}` | Environment variable overlays added/overridden specifically for this job's commands. |
 | `retries` | `integer` | `0` | Number of times to retry the job's entire sequence if any command fails. |
 | `retry_delay_seconds` | `number` | `0` | Delay (in seconds) to wait before retrying the job. |
 | `command_timeout_minutes`| `number` | `null` | Max execution duration (in minutes) allowed for the entire job command sequence. Commands exceeding this are terminated. |
 | `resume_setup_commands` | `list[str]` | `[]` | Optional list of safe, idempotent environment setup commands (e.g. `call neo.bat`, `call avast.bat`) that must replay when resuming an incomplete phase or retrying in a fresh subprocess, even if already marked `DONE`. |
+
+> [!TIP]
+> **Shared Job Settings (`common`)**: Define an optional top-level `common:` block (for shared `phases`, `commands`, `resume_setup_commands`, `env`, `retries`, etc.) to avoid repeating identical settings across jobs. Dictionaries (`phases`, `env`) deep-merge with per-job overrides; lists and scalars are replaced by the job's value. Inspect the merged result with `lbs validate <config> --expanded`.
 
 ---
 
@@ -200,6 +205,7 @@ The global entry point is `lbs`. It provides several subcommands.
 | **Overnight Resumed Run** | `lbs run config.yaml --resume latest --notifications` | Resumes a previous run and dispatches alerts on outcome. Append `--shutdown` to power the machine off when finished. |
 | **List Jobs** | `lbs list config.yaml` | Prints the names of all jobs in the order they will be executed, one per line. |
 | **Validate Configuration** | `lbs validate config.yaml` | Validates YAML syntax and config schema. Exit code `0` if valid, `2` if invalid. |
+| **Validate & Inspect Expanded Jobs** | `lbs validate config.yaml --expanded` | Validates the config and prints the expanded `jobs` list (after `common` merging) as YAML with `checkout` keys, omitting `settings`. |
 | **Validate Merged Configuration** | `lbs validate config.yaml -n private.yaml` | Validates syntax and merged schema of both the main configuration and private notification config together. |
 
 ### Global Options
@@ -254,6 +260,7 @@ lbs validate <config-path> [options]
 
 **Options:**
 * `-n <path>`, `--notifications-config <path>` — Path to a separate YAML notifications configuration file to validate together with the main config.
+* `--expanded` — Print the expanded `jobs` list (after merging `common`) as YAML with `checkout` keys. Never prints `settings`.
 
 #### `list`
 Print the names of all jobs defined in the configuration file, in order of execution (one per line).

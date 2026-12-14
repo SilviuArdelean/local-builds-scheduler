@@ -1581,3 +1581,90 @@ def test_cli_shutdown_guard_reports_interrupted_jobs_separately(tmp_path, capsys
         assert "run without job filters" not in captured.err
 
 
+def test_cli_validate_expanded_prints_jobs_with_checkout_and_no_settings(tmp_path):
+    """'lbs validate --expanded' prints expanded jobs with 'checkout', no 'settings'."""
+    ws_a = tmp_path / "ws_a"
+    ws_b = tmp_path / "ws_b"
+    ws_a.mkdir()
+    ws_b.mkdir()
+
+    config_file = tmp_path / "profile.yaml"
+    config_file.write_text(
+        f"""
+        settings:
+          log_dir: "./logs"
+          stop_on_failure: true
+        common:
+          resume_setup_commands:
+            - "call env.bat"
+          phases:
+            sync:
+              - "call sync"
+            build:
+              - "call build --debug"
+        jobs:
+          - name: job-a
+            checkout: "{ws_a.as_posix()}"
+          - name: job-b
+            checkout: "{ws_b.as_posix()}"
+            phases:
+              build:
+                - "call build --release"
+        """,
+        encoding="utf-8",
+    )
+
+    notif_file = tmp_path / "notifications.yaml"
+    notif_file.write_text(
+        """
+        notifications:
+          email:
+            smtp_host: "smtp.secret.local"
+            smtp_username: "secret-user"
+            smtp_password: "super-secret-password"
+            sender: "bot@secret.local"
+            recipients: ["dev@secret.local"]
+        """,
+        encoding="utf-8",
+    )
+
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "lbs",
+            "validate",
+            str(config_file),
+            "-n",
+            str(notif_file),
+            "--expanded",
+        ],
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert result.returncode == 0
+    assert "super-secret-password" not in result.stdout
+    assert "smtp.secret.local" not in result.stdout
+    assert "settings" not in result.stdout
+
+    parsed = yaml.safe_load(result.stdout)
+    assert list(parsed.keys()) == ["jobs"]
+    assert len(parsed["jobs"]) == 2
+    assert parsed["jobs"][0]["name"] == "job-a"
+    assert parsed["jobs"][0]["checkout"] == ws_a.as_posix()
+    assert "cwd" not in parsed["jobs"][0]
+    assert parsed["jobs"][0]["resume_setup_commands"] == ["call env.bat"]
+    assert parsed["jobs"][0]["phases"] == {
+        "sync": ["call sync"],
+        "build": ["call build --debug"],
+    }
+    assert parsed["jobs"][1]["name"] == "job-b"
+    assert parsed["jobs"][1]["checkout"] == ws_b.as_posix()
+    assert parsed["jobs"][1]["phases"] == {
+        "sync": ["call sync"],
+        "build": ["call build --release"],
+    }
+
+
+

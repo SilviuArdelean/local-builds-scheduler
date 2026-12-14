@@ -9,6 +9,6 @@ settings:
 
 jobs:
   - name: demo-build
-    cwd: demos/missing_deps_demo
+    checkout: demos/missing_deps_demo
     commands:
       - python -c "print('Build step completed without psutil warning.')"

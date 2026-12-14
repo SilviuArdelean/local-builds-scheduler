@@ -15,6 +15,7 @@
    - [2.2 Notification Settings (`settings.notifications`) & Credential Separation](#22-notification-settings-settingsnotifications--credential-separation)
    - [2.3 Job Specification (`jobs`)](#23-job-specification-jobs)
    - [2.4 Dual Schema: `commands` vs `phases`](#24-dual-schema-commands-vs-phases)
+   - [2.5 Shared Job Settings (`common`)](#25-shared-job-settings-common)
 3. [Section 3: OS & Subprocess Execution Mechanics](#section-3-os--subprocess-execution-mechanics)
    - [3.1 Process Isolation & Execution Model](#31-process-isolation--execution-model)
    - [3.2 The Windows `cmd.exe` Batch Trap & The `call` Requirement](#32-the-windows-cmdexe-batch-trap--the-call-requirement)
@@ -25,7 +26,7 @@
    - [4.3 Profile Segregation (Clean vs Nightly Incremental)](#43-profile-segregation-clean-vs-nightly-incremental)
 5. [Section 5: Validation, Safety Rules & Submodule Protection](#section-5-validation-safety-rules--submodule-protection)
    - [5.1 Static & Load-Time Validation Rules](#51-static--load-time-validation-rules)
-   - [5.2 Strict `cwd` Existence Checks](#52-strict-cwd-existence-checks)
+   - [5.2 `checkout` Existence Checks](#52-checkout-existence-checks)
    - [5.3 The Submodule Protection Pattern (`git clean -xffd -e /depot_tools/`)](#53-the-submodule-protection-pattern-git-clean--xffd--e-depot_tools)
 6. [Section 6: State Management, Resuming, and Phase Structuring](#section-6-state-management-resuming-and-phase-structuring)
    - [6.1 Execution State Tracking (`lbs_state.json`)](#61-execution-state-tracking-lbs_statejson)
@@ -49,7 +50,7 @@ Unlike cloud CI/CD systems that spin up ephemeral virtual machines or containers
 
 YAML configuration files are the central source of truth in LBS. They declare:
 1. **Global scheduler behaviors** (logging targets, abort policies, live streaming, notifications).
-2. **Repository targets and working directories** (`cwd`).
+2. **Repository targets and working directories** (`checkout`).
 3. **Execution stages** (single-pass `commands` or cross-job `phases`).
 4. **Environment overlays and fault tolerance** (`env`, timeouts, retries).
 
@@ -69,6 +70,7 @@ The configuration pipeline transforms raw YAML text into typed, validated Python
 +-----------------------------------------------------------------------+
 | 2. INGESTION & MERGE (_read_and_merge_config)                         |
 |    - yaml.safe_load parses document root                              |
+|    - _expand_profile merges 'common' into jobs & maps checkout -> cwd |
 |    - notifications.yaml overrides/augments settings.notifications     |
 |    - Environment variables expanded (${VAR} / $VAR)                   |
 +-----------------------------------------------------------------------+
@@ -76,7 +78,7 @@ The configuration pipeline transforms raw YAML text into typed, validated Python
                                    v
 +-----------------------------------------------------------------------+
 | 3. STATIC VALIDATION (validate_config)                                |
-|    - Unconditional verification: checks cwd folder existence on disk  |
+|    - Checks checkout folder existence on disk for enabled jobs        |
 |    - Mutually exclusive commands vs phases check                      |
 |    - Types, ranges, duplicates, and URL schemas validated             |
 +-----------------------------------------------------------------------+
@@ -102,7 +104,7 @@ Key dataclass models defined in [`lbs.config`](../lbs/config.py):
 * `Config`: Top-level configuration container holding `settings` and `jobs`.
 * `Settings`: Global execution policies (`stop_on_failure`, `log_dir`, `verbose`, `quiet`, `notifications`).
 * `NotificationsConfig` & `EmailConfig`: Dispatch endpoints (webhooks, email SMTP, desktop alerts).
-* `Job`: Execution unit defining target `cwd`, `build_it` activation toggle, `commands` or `phases`, environment overlays, retry counts, and execution timeouts.
+* `Job`: Execution unit defining target working directory (`checkout`, stored internally as `Job.cwd`), `build_it` activation toggle, `commands` or `phases`, environment overlays, retry counts, and execution timeouts.
 
 ---
 
@@ -118,7 +120,7 @@ settings:
 
 jobs:
   - name: my-build
-    cwd: "$PROJECT_ROOT/browser-src"
+    checkout: "$PROJECT_ROOT/browser-src"
     commands:
       - "python3 build.py --output ${BUILD_ARTIFACTS_DIR}"
 ```
@@ -222,7 +224,7 @@ The `jobs` section is a required list of job definitions executed sequentially i
 ```yaml
 jobs:
   - name: compile-neo-core
-    cwd: "d:\\sources\\browser-neo-one"
+    checkout: "d:\\sources\\browser-neo-one"
     build_it: true
     env:
       BUILD_MODE: "debug"
@@ -241,7 +243,7 @@ jobs:
 | Parameter | Type | Required | Default | Description |
 | :--- | :--- | :--- | :--- | :--- |
 | `name` | `string` | **Yes** | — | Unique alphanumeric identifier for the job. Used in logs (`<date>_<name>.log`), console displays, CLI filtering (`-j <name>`), and state tracking in `lbs_state.json`. |
-| `cwd` | `string` | **Yes** | — | Working directory where commands will execute. **Must exist on disk at configuration load time**, even if `build_it` is set to `false`. |
+| `checkout` | `string` | **Yes** | — | Working directory (checkout path) where commands will execute. Must exist on disk for enabled, selected jobs at load time. *(`cwd` is accepted as a deprecated alias and emits a `FutureWarning`; specifying both `checkout` and `cwd` raises a `ConfigError`.)* |
 | `build_it` | `boolean` | No | `true` | Activation flag. When `false`, the scheduler skips the job entirely during execution without running any commands. |
 | `commands` | `list[str]` | *Conditional* | `[]` | Single-pass list of shell commands executed sequentially. Mutually exclusive with `phases`. |
 | `phases` | `dict[str, list[str]]` | *Conditional* | `{}` | Named execution stages (e.g., `sync`, `build`, `test`). Mutually exclusive with `commands`. |
@@ -262,7 +264,7 @@ Ideal for lightweight jobs, quick utility sequences, or standalone builds that d
 ```yaml
 jobs:
   - name: cleanup-caches
-    cwd: "c:\\sources\\tools"
+    checkout: "c:\\sources\\tools"
     build_it: true
     commands:
       - "call clean_ccache.bat"
@@ -275,7 +277,7 @@ Designed for complex repositories where tasks must be separated into distinct st
 ```yaml
 jobs:
   - name: neo-chromium-build
-    cwd: "c:\\sources\\browser-neo-one"
+    checkout: "c:\\sources\\browser-neo-one"
     build_it: true
     phases:
       sync:
@@ -292,6 +294,63 @@ jobs:
 > ```
 > ConfigError: Job 'my-job' cannot specify both 'commands' and 'phases'
 > ```
+
+---
+
+### 2.5 Shared Job Settings (`common`)
+
+Profiles with multiple checkouts of the same repository often repeat identical `resume_setup_commands`, `phases`, `env`, or retry settings in every job. The optional top-level `common` section defines defaults that are automatically merged into every job when the profile is loaded:
+
+```yaml
+common:
+  resume_setup_commands:
+    - "call neo.bat"
+  phases:
+    sync:
+      - "call neo.bat"
+      - "call git fetch origin"
+      - "call gclient sync -f -D -j 4"
+    build:
+      - "call neo.bat"
+      - "call python3 build.py --shared --debug --ccache -t chrome"
+
+jobs:
+  - name: neo-c-one
+    build_it: false
+    checkout: "c:\\sources\\browser-neo-one"
+
+  - name: neo-d-one-release
+    build_it: false
+    checkout: "d:\\sources\\browser-neo-one"
+    phases:
+      build:
+        - "call neo.bat"
+        - "call python3 build.py --static --release --ccache -t chrome"
+```
+
+#### Allowed & Forbidden Keys
+* **Allowed**: Any shared job configuration key (`phases`, `commands`, `resume_setup_commands`, `env`, `retries`, `retry_delay_seconds`, `command_timeout_minutes`). Type and value rules are enforced after merging.
+* **Forbidden** (per-job only): `name`, `checkout`, `cwd`, and `build_it`. Including any of these in `common` raises a `ConfigError`.
+* If `common` is omitted or `null`, no merging occurs. If it is not a dictionary, a `ConfigError` is raised.
+
+#### Merge Rules (Job over `common`)
+
+| Value Type | Behaviour |
+| :--- | :--- |
+| Dictionary (`phases`, `env`) | Deep merge: job keys win; missing keys are inherited (preserving `common` key order, e.g., `sync` before `build`). |
+| List (`phases.<name>`, `commands`, `resume_setup_commands`) | Job's list **replaces** the inherited list completely. |
+| Scalar (`retries`, `retry_delay_seconds`, `command_timeout_minutes`) | Job's value replaces the inherited value. |
+
+* **`commands` vs `phases` rule**: If a job specifies `commands`, it does **not** inherit `common.phases`. Conversely, if a job specifies `phases`, it does **not** inherit `common.commands`. A job that defines neither inherits whatever `common` provides.
+* **Environment variable expansion**: `${VAR}` / `$VAR` interpolation runs after `common` expansion, so variables inside `common` are expanded for every job.
+* **Deep-copy isolation**: Each job receives independent deep copies of all merged lists and dictionaries.
+
+#### Inspecting the Expanded Result
+To inspect the exact job list after `common` expansion without executing anything:
+```bash
+lbs validate configs/my-profile.yaml --expanded
+```
+This validates the profile and prints only the expanded `jobs` list as YAML (with `checkout` keys). `settings` is never printed, so credentials merged from `notifications.yaml` are never exposed.
 
 ---
 
@@ -493,21 +552,17 @@ Exit code `0` indicates the configuration is 100% valid. Exit code `2` indicates
 
 ---
 
-### 5.2 Strict `cwd` Existence Checks
+### 5.2 `checkout` Existence Checks
 
-A critical design choice in LBS is **strict load-time directory validation**:
+LBS validates working directory (`checkout`) existence on disk at load time for enabled, selected jobs:
 ```python
 # lbs/config.py
-if not Path(cwd).is_dir():
-    raise ConfigError(f"Job '{name}' 'cwd' directory does not exist: {cwd}")
+if check_cwd and not Path(cwd).is_dir():
+    raise ConfigError(f"Job '{name}' 'checkout' directory does not exist: {cwd}")
 ```
 
-#### Why `cwd` is Checked Even When `build_it: false`
-Even if a job is disabled (`build_it: false`), LBS **strictly requires that its `cwd` directory exists on the host filesystem during config loading**.
-
-* **The Rationale**: This prevents typos in paths (e.g., `c:\sourcess\project` instead of `c:\sources\project`) from silently sleeping in configuration files for months until someone flips `build_it: true`.
-* **The Operational Impact**: If a configuration template lists 5 clones, but the host machine only has 4 of them cloned, `lbs validate` and `lbs run` will raise a `ConfigError` citing the missing directory.
-* **The Fix**: Comment out or remove any clone blocks whose working directories do not yet exist on that physical workstation.
+* **Enabled jobs**: If an active job (`build_it: true`, the default) points to a missing directory, `lbs validate` and `lbs run` raise a `ConfigError` before launching any subprocess.
+* **Disabled or filtered-out jobs**: Jobs with `build_it: false` (or excluded via `-j <name>`) still undergo full schema validation (e.g. `checkout` must be a non-empty string), while disk existence checks are skipped so shared multi-workstation templates remain usable when some clones are disabled.
 
 ---
 

@@ -35,16 +35,26 @@ def _is_internal_module_error(exc: ModuleNotFoundError) -> bool:
 
 
 try:
+    import yaml
+
     from lbs import Scheduler, clean_session_state
-    from lbs.config import Config, ConfigError, load_config, resolve_status_path
+    from lbs.config import (
+        Config,
+        ConfigError,
+        _read_and_merge_config,
+        load_config,
+        resolve_status_path,
+    )
 except ModuleNotFoundError as exc:
     if _is_internal_module_error(exc):
         raise
     _MISSING_DEPENDENCY_ERROR = exc
+    yaml = None  # type: ignore[assignment]
     Scheduler = None  # type: ignore[assignment]
     clean_session_state = None  # type: ignore[assignment]
     Config = None  # type: ignore[assignment,misc]
     ConfigError = Exception  # type: ignore[assignment,misc]
+    _read_and_merge_config = None  # type: ignore[assignment]
     load_config = None  # type: ignore[assignment]
     resolve_status_path = None  # type: ignore[assignment]
 
@@ -352,15 +362,27 @@ def cmd_run(args: argparse.Namespace) -> None:
 def cmd_validate(args: argparse.Namespace) -> None:
     """Handle the 'lbs validate <config>' subcommand."""
     try:
+        notif_path = getattr(args, "notifications_config", None)
         config = load_config(
             args.config,
-            notifications_path=getattr(args, "notifications_config", None),
+            notifications_path=notif_path,
         )
         for issue in find_missing_dependencies(
             ignored=resolve_ignored_dependencies(config),
         ):
             print(format_dependency_issue(issue), file=sys.stderr)
-        print("Configuration is valid.")
+        if getattr(args, "expanded", False):
+            expanded_data = _read_and_merge_config(Path(args.config), notif_path)
+            expanded_jobs = [
+                {("checkout" if k == "cwd" else k): v for k, v in job.items()}
+                for job in expanded_data["jobs"]
+            ]
+            print(
+                yaml.safe_dump({"jobs": expanded_jobs}, sort_keys=False),
+                end="",
+            )
+        else:
+            print("Configuration is valid.")
         sys.exit(0)
     except ConfigError as e:
         print(f"Error: {e}", file=sys.stderr)
@@ -523,6 +545,11 @@ def build_parser() -> argparse.ArgumentParser:
         "-n",
         "--notifications-config",
         help="Path to the separate YAML notifications config file.",
+    )
+    val_parser.add_argument(
+        "--expanded",
+        action="store_true",
+        help="Print the expanded jobs list as YAML after successful validation.",
     )
     val_parser.set_defaults(func=cmd_validate)
 
