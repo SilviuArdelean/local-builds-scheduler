@@ -5,12 +5,14 @@
 lbs.config – Configuration loader and validator.
 """
 
-from dataclasses import dataclass, field
-from enum import Enum
+import copy
 import math
 import os
-from pathlib import Path
 import re
+import warnings
+from dataclasses import dataclass, field
+from enum import Enum
+from pathlib import Path
 
 import yaml
 
@@ -143,16 +145,16 @@ def _validate_job_cwd_and_commands(
     check_cwd: bool = True,
 ) -> None:
     """Validates the cwd and commands list or phases dictionary for a job."""
-    # Working Directory (CWD)
+    # Working Directory (CWD / checkout)
     if "cwd" not in job_data:
-        raise ConfigError(f"Job '{name}' is missing 'cwd' field")
+        raise ConfigError(f"Job '{name}' is missing 'checkout' field")
     cwd = job_data["cwd"]
     if not isinstance(cwd, str) or not cwd.strip():
         raise ConfigError(
-            f"Job '{name}' 'cwd' field must be a non-empty string")
+            f"Job '{name}' 'checkout' field must be a non-empty string")
     if check_cwd and not Path(cwd).is_dir():
         raise ConfigError(
-            f"Job '{name}' 'cwd' directory does not exist: {cwd}")
+            f"Job '{name}' 'checkout' directory does not exist: {cwd}")
 
     # Commands list or Phases dictionary
     has_commands = "commands" in job_data
@@ -429,6 +431,87 @@ def _validate_settings(settings_data: dict) -> None:
         _validate_system_resources_config(settings_data["system_resources"])
 
 
+def _deep_merge(base: dict, override: dict) -> dict:
+    """Recursively merge override onto base, deep-copying all values.
+
+    Dicts are deep-merged (override keys win, base key order is preserved);
+    lists and scalars in override replace those in base.
+    """
+    result = {k: copy.deepcopy(v) for k, v in base.items()}
+    for key, value in override.items():
+        if (
+            key in result
+            and isinstance(result[key], dict)
+            and isinstance(value, dict)
+        ):
+            result[key] = _deep_merge(result[key], value)
+        else:
+            result[key] = copy.deepcopy(value)
+    return result
+
+
+def _expand_profile(data: dict) -> dict:
+    """Expand top-level 'common' into each job and normalize 'checkout'/'cwd'."""
+    common = data.pop("common", None)
+    if common is not None:
+        if not isinstance(common, dict):
+            raise ConfigError("'common' section must be a dictionary")
+        for forbidden_key in ("name", "checkout", "cwd", "build_it"):
+            if forbidden_key in common:
+                raise ConfigError(
+                    f"'common' section cannot contain per-job key '{forbidden_key}'"
+                )
+    else:
+        common = {}
+
+    jobs = data.get("jobs")
+    if not isinstance(jobs, list):
+        return data
+
+    expanded_jobs = []
+    for idx, job in enumerate(jobs):
+        if not isinstance(job, dict):
+            expanded_jobs.append(job)
+            continue
+
+        if common:
+            effective_common = common
+            if "commands" in job and "phases" in common:
+                effective_common = {
+                    k: v for k, v in common.items() if k != "phases"
+                }
+            elif "phases" in job and "commands" in common:
+                effective_common = {
+                    k: v for k, v in common.items() if k != "commands"
+                }
+            merged = _deep_merge(effective_common, job)
+        else:
+            merged = copy.deepcopy(job)
+
+        job_name = merged.get("name", f"at index {idx}")
+        has_checkout = "checkout" in merged
+        has_cwd = "cwd" in merged
+        if has_checkout and has_cwd:
+            raise ConfigError(
+                f"Job '{job_name}' specifies both 'checkout' and 'cwd'"
+            )
+        if has_checkout:
+            merged = {
+                ("cwd" if k == "checkout" else k): v for k, v in merged.items()
+            }
+        elif has_cwd:
+            warnings.warn(
+                f"Job '{job_name}': 'cwd' is deprecated, use 'checkout'",
+                FutureWarning,
+                stacklevel=2,
+            )
+
+        expanded_jobs.append(merged)
+
+    data["jobs"] = expanded_jobs
+    return data
+
+
 def _expand_env_vars(val):
     if isinstance(val, str):
 
@@ -458,6 +541,8 @@ def _read_and_merge_config(path: Path,
         raise ConfigError("Configuration file is empty")
     elif not isinstance(data, dict):
         raise ConfigError("Configuration root must be a YAML dictionary")
+
+    data = _expand_profile(data)
 
     # Resolve and merge notifications
     resolved_notif_path = None

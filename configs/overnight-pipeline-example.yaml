@@ -28,7 +28,7 @@ jobs:
   # Job 1: Environment check & workspace preparation.
   # Demonstrates directory creation, entry, file write, and cleanup in sequence.
   - name: prep-workspace
-    cwd: "."
+    checkout: "."
     env:
       BUILD_STAGE: "initialization"
       OUTPUT_FILENAME: "build_version.txt"
@@ -45,7 +45,7 @@ jobs:
   # Job 2: Main compilation queue for Application Alpha (Debug and Release targets)
   # Demonstrates retries, custom delay intervals, and environment variable persistence.
   - name: compile-alpha
-    cwd: "."
+    checkout: "."
     retries: 1
     retry_delay_seconds: 30
     command_timeout_minutes: 45
@@ -61,7 +61,7 @@ jobs:
   # Job 3: Compiler Cache Maintenance
   # Runs after building to prevent the local cache directory from growing too large.
   - name: ccache-cleanup
-    cwd: "."
+    checkout: "."
     commands:
       - "echo '=== Evicting Outdated Cache Entries ==='"
       - "echo 'Checking compiler cache statistics...'"
@@ -71,7 +71,7 @@ jobs:
   # Job 4: Automated Verification / Tests
   # Executes only if Job 2 and 3 finish successfully. Demonstrates isolated environments.
   - name: run-tests
-    cwd: "."
+    checkout: "."
     env:
       TEST_SUITE_LEVEL: "smoke"
     commands:
